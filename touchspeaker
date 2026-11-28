@@ -1,0 +1,5 @@
+#!/bin/sh
+# Open the terminal dashboard; the engine is built on first launch.
+set -eu
+touchspeaker_root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+exec /bin/sh "$touchspeaker_root/nospeaker" "$@"

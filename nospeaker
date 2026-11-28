@@ -1,0 +1,16 @@
+#!/bin/sh
+# User entry point. Compile on first launch (or when the bundled source changes).
+set -eu
+nospeaker_root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if [ "$(uname -s)" != Darwin ]; then
+    printf 'TouchSpeaker needs macOS and a Force Touch trackpad.\n' >&2
+    exit 1
+fi
+nospeaker_binary="$nospeaker_root/.build/nospeaker"
+nospeaker_rebuild=false
+[ -x "$nospeaker_binary" ] || nospeaker_rebuild=true
+for nospeaker_source in "$nospeaker_root"/Sources/*.swift "$nospeaker_root/build.sh"; do
+    if [ "$nospeaker_source" -nt "$nospeaker_binary" ]; then nospeaker_rebuild=true; fi
+done
+if [ "$nospeaker_rebuild" = true ]; then /bin/sh "$nospeaker_root/build.sh" --native; fi
+exec "$nospeaker_binary" "$@"

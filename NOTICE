@@ -1,0 +1,14 @@
+TouchSpeaker
+
+The trackpad synthesis engine is derived from nospeaker:
+  Copyright (c) 2026 Cody Collier
+  https://github.com/os6/nospeaker
+  Source revision: 390da3e7cc395727fb02870267dc661ba08bd0f3
+
+The original engine is licensed under the MIT License, reproduced in
+LICENSES/nospeaker-MIT.txt. Its copyright and permission notice are retained.
+
+TouchSpeaker adds a terminal dashboard, independently selectable activities,
+back navigation, persistent settings, and local audio import and playback.
+The repository's Apache License 2.0 is retained in LICENSE. The original
+nospeaker portions remain subject to their included MIT terms.

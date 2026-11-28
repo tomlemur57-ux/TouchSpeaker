@@ -1,0 +1,59 @@
+name: macOS build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Prepare terminal test dependencies
+        run: |
+          python3 -m venv "$RUNNER_TEMP/touchspeaker-tests"
+          "$RUNNER_TEMP/touchspeaker-tests/bin/python3" -m pip install --disable-pip-version-check pexpect==4.9.0 ptyprocess==0.7.0
+          echo "$RUNNER_TEMP/touchspeaker-tests/bin" >> "$GITHUB_PATH"
+
+      - name: Run tests and native build
+        run: ./test.sh
+
+      - name: Build universal executable
+        if: matrix.runner == 'macos-15'
+        run: |
+          ./build.sh --universal
+          xcrun lipo -verify_arch arm64 x86_64 .build/nospeaker
+          /usr/bin/codesign --verify --strict .build/nospeaker
+
+      - name: Package universal executable
+        if: matrix.runner == 'macos-15'
+        run: /bin/sh .github/scripts/package.sh
+
+      - name: Upload macOS download
+        if: matrix.runner == 'macos-15'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: TouchSpeaker-macos-universal
+          path: dist/TouchSpeaker-macos-universal.zip
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
