@@ -39,14 +39,14 @@ struct MusicTests {
         }
 
         let chord = try analyseMusicSamples(signal([440, 880, 1760]))
-        for frequency in [440.0, 880.0, 1760.0] {
-            check(chord[5].tones.contains { abs($0.hz - frequency) < 4 }, "chord component \(frequency) retained")
-        }
+        check(chord[5].tones.count == 2, "polyphonic music uses two motor tones")
+        check(chord[5].tones.allSatisfy { tone in [440.0, 880.0, 1760.0].contains { abs(tone.hz - $0) < 4 } }, "chord tones remain actual source components")
         for frames in [tone, offBin, chord] {
-            check(frames.allSatisfy { $0.tones.count <= 3 }, "at most three motor tones")
-            check(frames.allSatisfy { $0.level.isFinite && $0.level >= 0 && $0.level <= 0.851 }, "bounded strength")
+            check(frames.allSatisfy { $0.tones.count <= 2 }, "at most two motor tones")
+            check(frames.allSatisfy { $0.level.isFinite && $0.level >= 0 && $0.level <= 1 }, "bounded strength")
             check(frames.allSatisfy { $0.tones.allSatisfy { $0.hz.isFinite && $0.hz >= 100 && $0.hz <= 4000 && $0.amp.isFinite && $0.amp > 0 && $0.amp <= 1 } }, "valid motor frequencies and amplitudes")
             check(frames.allSatisfy { $0.tones.isEmpty || abs($0.tones.reduce(0) { $0 + $1.amp } - 1) < 1e-9 }, "tone amplitudes sum to one")
+            check(frames.allSatisfy { $0.carrierHz.isFinite && ($0.carrierHz == 0 || (60...250).contains($0.carrierHz)) }, "bounded bass carrier")
         }
 
         let high = try analyseMusicSamples(signal([6000]))
@@ -75,11 +75,138 @@ struct MusicTests {
         })
         check(lastProgress == 1, "analysis progress completes")
 
+        try dynamicsAndTrackingTests()
+        try cacheTests()
         try pathAndLibraryTests()
         #if os(macOS)
         try nativeDecodeTests()
         #endif
         print("Passed \(checks) music, path and library checks.")
+    }
+
+    static func dynamicsAndTrackingTests() throws {
+        let empty = [Float](repeating: 0, count: 1920)
+        let gated = try analyseMusicSamples(empty + signal([1000], seconds: 0.12) + empty)
+        check(gated[0..<6].allSatisfy { $0.level == 0 }, "spectral window cannot start a note before the source")
+        check(gated[6..<12].allSatisfy { $0.level > 0.9 }, "note attacks retain full strength")
+        check(gated[12..<18].allSatisfy { $0.level == 0 }, "spectral window cannot ring into silence")
+
+        let transient = try analyseMusicSamples([Float](repeating: 0, count: 640) + signal([1000], seconds: musicHop) + [Float](repeating: 0, count: 640))
+        check(transient.enumerated().filter { $0.element.level > 0 }.map(\.offset) == [2], "short attacks remain in their original time slice")
+        let quiet = try analyseMusicSamples(signal([1000]).map { $0 * 0.003 })
+        check(quiet.allSatisfy { $0.level < 0.15 }, "very quiet recordings are not normalized to full output")
+        let dynamic = try analyseMusicSamples(signal([1000], seconds: 0.2) + signal([1000], seconds: 0.2).map { $0 * 0.1 })
+        check(dynamic[4].level > 0.99 && dynamic[14].level < 0.2 && dynamic[14].level > 0.1, "quiet passages retain their dynamic contrast")
+        let dc = try analyseMusicSamples([Float](repeating: 0.7, count: 1600))
+        check(dc.allSatisfy { $0.level == 0 }, "DC offset cannot drive the motor")
+
+        let bass = try analyseMusicSamples(signal([82.41]))
+        check(abs(bass[5].carrierHz - 82.41) < 2, "sub-100 Hz bass controls its own retrigger period")
+        check(bass[5].tones.contains { abs($0.hz - 164.82) < 4 }, "sub-bass tone is represented inside the motor band")
+        let mixedBass = try analyseMusicSamples(signal([110, 880]))
+        check(abs(mixedBass[5].carrierHz - 110) < 3, "bass carrier survives a simultaneous upper tone")
+        let high = try analyseMusicSamples(signal([1000]))
+        check(high.allSatisfy { $0.carrierHz == 0 }, "upper tone does not invent an unrelated bass pitch")
+
+        let transition = try analyseMusicSamples(signal([440], seconds: 0.2) + signal([880], seconds: 0.2))
+        check(transition[4].tones.contains { abs($0.hz - 440) < 4 } && transition[16].tones.contains { abs($0.hz - 880) < 4 }, "tracking follows genuine note changes")
+        let competing: [Float] = (0..<16000).map { index in
+            let t = Double(index) / musicSampleRate
+            let change = index / 320 % 2 == 0 ? 0.003 : -0.003
+            return Float(0.35 * sin(2 * .pi * 440 * t) + (0.2 + change) * sin(2 * .pi * 880 * t) + (0.2 - change) * sin(2 * .pi * 1760 * t))
+        }
+        let stable = try analyseMusicSamples(competing)
+        let secondNotes = stable[5..<45].map { frame in frame.tones.first { $0.hz > 600 }!.hz }
+        let switches = zip(secondNotes, secondNotes.dropFirst()).filter { abs($0 - $1) > 100 }.count
+        check(switches == 0, "small competing-peak changes do not flicker between notes")
+    }
+
+    static func cacheTests() throws {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appendingPathComponent("nospeaker-cache-tests-" + UUID().uuidString)
+        try manager.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: root) }
+        let source = root.appendingPathComponent("tone.mp3")
+        try Data("sample source".utf8).write(to: source)
+        let cache = MusicAnalysisCache(directory: root.appendingPathComponent("Analysis"))
+        let frames = try analyseMusicSamples(signal([110, 880]))
+        let fingerprint = try MusicAnalysisCache.fingerprint(source)
+        check(try cache.load(for: source, fingerprint: fingerprint) == nil, "new source has no cached analysis")
+        try cache.store(frames, for: source, fingerprint: fingerprint)
+        let loaded = try cache.load(for: source, fingerprint: fingerprint)!
+        check(loaded.count == frames.count && zip(loaded, frames).allSatisfy { a, b in
+            a.level == b.level && a.carrierHz == b.carrierHz && a.tones.count == b.tones.count &&
+                zip(a.tones, b.tones).allSatisfy { $0.hz == $1.hz && $0.amp == $1.amp }
+        }, "cache round trip preserves exact motor frames")
+        let hit = try analyseMusicFile(source, cacheDirectory: cache.directory)
+        check(hit.count == frames.count, "cache hit bypasses decoding entirely")
+
+        let entryURL = cache.fileURL(for: source)
+        var json = try JSONSerialization.jsonObject(with: Data(contentsOf: entryURL)) as! [String: Any]
+        json["version"] = MusicAnalysisCache.version + 1
+        try JSONSerialization.data(withJSONObject: json).write(to: entryURL)
+        check(try cache.load(for: source, fingerprint: fingerprint) == nil, "analysis version changes invalidate cache")
+        check(!manager.fileExists(atPath: entryURL.path), "invalid entry is removed")
+        try cache.store(frames, for: source, fingerprint: fingerprint)
+        json = try JSONSerialization.jsonObject(with: Data(contentsOf: entryURL)) as! [String: Any]
+        var payload = Data(base64Encoded: json["payload"] as! String)!
+        payload[0] ^= 1
+        json["payload"] = payload.base64EncodedString()
+        try JSONSerialization.data(withJSONObject: json).write(to: entryURL)
+        check(try cache.load(for: source, fingerprint: fingerprint) == nil, "payload checksum detects corruption")
+        try Data("broken json".utf8).write(to: entryURL)
+        check(try cache.load(for: source, fingerprint: fingerprint) == nil, "truncated cache becomes a miss")
+        try cache.store(frames, for: source, fingerprint: fingerprint)
+        let modificationDate = try source.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate!
+        try Data("altered bytes".utf8).write(to: source)
+        try manager.setAttributes([.modificationDate: modificationDate], ofItemAtPath: source.path)
+        let changed = try MusicAnalysisCache.fingerprint(source)
+        check(changed.byteCount == fingerprint.byteCount && changed != fingerprint, "full source checksum detects equal-size changes with the same timestamp")
+        check(try cache.load(for: source, fingerprint: changed) == nil, "modified source cannot reuse old frames")
+        expectFailure("invalid motor data cannot enter cache") {
+            try cache.store([MusicFrame(tones: [(440, 1)], level: .nan)], for: source, fingerprint: changed)
+        }
+
+        var calls = 0
+        let largeSource = root.appendingPathComponent("large.mp3")
+        try Data(repeating: 1, count: 1_048_576).write(to: largeSource)
+        expectFailure("source hashing responds to cancellation") {
+            _ = try MusicAnalysisCache.fingerprint(largeSource, cancelled: { calls += 1; return calls > 2 })
+        }
+        check(calls == 3, "hashing checks cancellation between bounded reads")
+        try cache.store(frames, for: source, fingerprint: changed)
+        calls = 0
+        expectFailure("cache serialization responds to cancellation") {
+            try cache.store(Array(repeating: frames[4], count: 1024), for: source, fingerprint: changed, cancelled: {
+                calls += 1; return calls > 2
+            })
+        }
+        check(try cache.load(for: source, fingerprint: changed)?.count == frames.count, "cancelled cache write preserves previous complete entry")
+        calls = 0
+        expectFailure("reading a prepared song remains cancellable") {
+            _ = try cache.load(for: source, fingerprint: changed, cancelled: { calls += 1; return calls > 2 })
+        }
+        let longFrames = Array(repeating: frames[4], count: Int(maximumSongDuration / musicHop))
+        try cache.store(longFrames, for: largeSource, fingerprint: MusicAnalysisCache.fingerprint(largeSource))
+        check(try cache.load(for: largeSource, fingerprint: MusicAnalysisCache.fingerprint(largeSource))?.count == longFrames.count, "a full-length song fits the bounded cache format")
+
+        let bounded = MusicAnalysisCache(directory: root.appendingPathComponent("Bounded"), maximumEntries: 2)
+        var sources: [URL] = []
+        for index in 0..<3 {
+            let item = root.appendingPathComponent("bounded-\(index).mp3")
+            try Data([UInt8(index)]).write(to: item)
+            sources.append(item)
+            try bounded.store(frames, for: item, fingerprint: MusicAnalysisCache.fingerprint(item))
+            if index == 0 { try manager.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1)], ofItemAtPath: bounded.fileURL(for: item).path) }
+        }
+        check(try manager.contentsOfDirectory(atPath: bounded.directory.path).count == 2, "cache entry count remains bounded")
+        check(!manager.fileExists(atPath: bounded.fileURL(for: sources[0]).path), "least recently used entry is evicted")
+        let entryBytes = try Data(contentsOf: bounded.fileURL(for: sources[2])).count
+        let byteBounded = MusicAnalysisCache(directory: root.appendingPathComponent("ByteBounded"), maximumBytes: entryBytes + 32)
+        for item in sources { try byteBounded.store(frames, for: item, fingerprint: MusicAnalysisCache.fingerprint(item)) }
+        let files = try manager.contentsOfDirectory(at: byteBounded.directory, includingPropertiesForKeys: [.fileSizeKey])
+        let totalBytes = try files.reduce(0) { try $0 + $1.resourceValues(forKeys: [.fileSizeKey]).fileSize! }
+        check(totalBytes <= byteBounded.maximumBytes, "cache total bytes remain bounded")
     }
 
     static func pathAndLibraryTests() throws {
@@ -103,14 +230,20 @@ struct MusicTests {
         try JSONEncoder().encode([song]).write(to: root.appendingPathComponent("songs.json"))
         check(try library.entries().first?.id == id, "library survives reopen")
         check(try SongLibrary(root: root).entries().count == 1, "persistent library metadata")
+        let cache = MusicAnalysisCache(directory: library.analysisCacheDirectory)
+        try cache.store(analyseMusicSamples(signal([440])), for: library.fileURL(for: song),
+                        fingerprint: MusicAnalysisCache.fingerprint(library.fileURL(for: song)))
         try library.remove(song)
         check(try library.entries().isEmpty, "remove updates index")
         check(!FileManager.default.fileExists(atPath: library.fileURL(for: song).path), "remove deletes imported copy")
+        check(!FileManager.default.fileExists(atPath: cache.fileURL(for: library.fileURL(for: song)).path), "removing a song also removes its analysis")
         let unsafe = SongEntry(id: id, title: "Bad", filename: "../../outside.mp3", duration: 1)
         try JSONEncoder().encode([unsafe]).write(to: root.appendingPathComponent("songs.json"))
         expectFailure("invalid index cannot escape Songs folder") { _ = try library.entries() }
         try Data("invalid json".utf8).write(to: root.appendingPathComponent("songs.json"))
         expectFailure("corrupt index not silently reset") { _ = try SongLibrary(root: root) }
+        try Data(repeating: 0x20, count: 4 * 1024 * 1024 + 1).write(to: root.appendingPathComponent("songs.json"))
+        expectFailure("oversized library index is rejected by a bounded read") { _ = try library.entries() }
     }
 
     #if os(macOS)
@@ -131,12 +264,22 @@ struct MusicTests {
         for sample in samples { u16(UInt16(bitPattern: Int16(sample * 32767))) }
         try wav.write(to: source)
         let library = try SongLibrary(root: root.appendingPathComponent("Library"))
-        let song = try library.importFile(source)
+        var importProgress = -1.0
+        let song = try library.importFile(source, progress: { value in
+            check(value >= importProgress && value <= 1, "import and analysis progress is monotonic")
+            importProgress = value
+        })
         check(abs(song.duration - 0.25) < 0.03, "native decoder duration")
         check(song.title == "Synthetic tone", "original song title preserved")
         check(FileManager.default.fileExists(atPath: source.path), "import leaves original file intact")
-        let frames = try analyseMusicFile(library.fileURL(for: song))
+        let cache = MusicAnalysisCache(directory: library.analysisCacheDirectory)
+        let fingerprint = try MusicAnalysisCache.fingerprint(library.fileURL(for: song))
+        check(try cache.load(for: library.fileURL(for: song), fingerprint: fingerprint) != nil, "import prepares analysis before the first play")
+        let frames = try analyseMusicFile(library.fileURL(for: song), cacheDirectory: library.analysisCacheDirectory)
         check(frames.contains { $0.tones.contains { abs($0.hz - 440) < 5 } }, "decoded WAV feeds actual music analyser")
+        try Data("corrupt cache".utf8).write(to: cache.fileURL(for: library.fileURL(for: song)))
+        let rebuilt = try analyseMusicFile(library.fileURL(for: song), cacheDirectory: library.analysisCacheDirectory)
+        check(rebuilt.count == frames.count && rebuilt.contains { $0.tones.contains { abs($0.hz - 440) < 5 } }, "corrupt cache is rebuilt from the stored audio")
         let song2 = try library.importFile(source)
         check(song.id != song2.id, "duplicate names remain separate songs")
         try library.remove(song)
@@ -145,14 +288,26 @@ struct MusicTests {
             _ = try library.importFile(source, cancelled: { true })
         }
         check(try library.entries().count == 1, "cancel leaves library unchanged")
+        var cancelAnalysis = false
+        expectFailure("cancelling analysis during import leaves no half-imported song") {
+            _ = try library.importFile(source, cancelled: { cancelAnalysis }, progress: { if $0 >= 0.35 { cancelAnalysis = true } })
+        }
+        check(try library.entries().count == 1, "analysis cancellation leaves the index unchanged")
+        let staged = try FileManager.default.contentsOfDirectory(atPath: library.fileURL(for: song2).deletingLastPathComponent().path)
+        check(staged.allSatisfy { !$0.hasPrefix(".importing-") }, "cancelled imports clean up staged files")
         let bad = root.appendingPathComponent("broken.mp3")
         try Data("not an mp3".utf8).write(to: bad)
         expectFailure("invalid MP3 does not enter library") { _ = try library.importFile(bad) }
         check(try library.entries().count == 1, "failed import leaves library unchanged")
 
+        let uncachedLibrary = try SongLibrary(root: root.appendingPathComponent("Uncached"))
+        try Data("cache unavailable".utf8).write(to: uncachedLibrary.analysisCacheDirectory)
+        let uncachedSong = try uncachedLibrary.importFile(source)
+        check(try uncachedLibrary.entries().first?.id == uncachedSong.id, "unavailable cache does not block a valid import")
+
         if let fixture = ProcessInfo.processInfo.environment["TEST_MP3_FIXTURE"] {
             let mp3 = try library.importFile(URL(fileURLWithPath: fixture))
-            let mp3Frames = try analyseMusicFile(library.fileURL(for: mp3))
+            let mp3Frames = try analyseMusicFile(library.fileURL(for: mp3), cacheDirectory: library.analysisCacheDirectory)
             check(mp3Frames.contains { $0.level > 0 }, "MP3 fixture decodes to motor tones")
         }
     }

@@ -39,8 +39,12 @@ This download includes a compiled executable for Apple Silicon and Intel Macs; n
 
 Choose speech, melody, beat, rap, heartbeat, tone sweep, touch instrument, or your own MP3s.
 Use arrows and Return to select an activity. B/Escape returns to the previous menu; Q quits at home.
-Custom songs support Space to pause/resume, R to restart, and B/Escape to stop.
+During an activity, Space pauses/resumes, R restarts, L toggles looping, and B/Escape returns.
+Custom songs also support left/right arrows to seek five seconds.
+When an activity finishes, R replays it and Enter returns to the dashboard.
 Import songs through Custom songs using the file picker or a pasted/dragged local file path.
+Search the song library with /; press D to remove a selected import.
+Settings includes a 1 kHz sound test and a trackpad diagnostic report.
 
 Requires macOS 12+ on Apple Silicon or macOS 13+ on Intel, and a compatible Force Touch trackpad for playback.
 Songs are rendered as simplified haptic tones. The motor is not a full-range audio speaker.
@@ -52,6 +56,7 @@ See LICENSE, NOTICE, and LICENSES for license terms and attribution.
 README
 
 {
+    ./.build/nospeaker --version
     printf 'Source commit: '
     git rev-parse HEAD
     printf 'Architectures: '

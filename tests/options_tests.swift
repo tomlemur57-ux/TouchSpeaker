@@ -14,6 +14,7 @@ struct OptionsTests {
     }
     static func main() throws {
         check(try CommandOptions.parse([]).dashboard, "default opens dashboard")
+        check(try CommandOptions.parse([]).strength == 1, "new default matches original motor strength")
         check(try CommandOptions.parse(["--plain"]).dashboard, "plain still opens dashboard")
         check(try CommandOptions.parse(["--show"]).mode == "show", "original show explicit")
         check(try CommandOptions.parse(["--sweep"]).mode == "sweep", "legacy sweep retained")
@@ -31,6 +32,15 @@ struct OptionsTests {
         let settings = try CommandOptions.parse(["--external", "--voice", "Eddy (German)", "--strength", "0.25"])
         check(settings.external && settings.voice == "Eddy (German)" && settings.strength == 0.25, "settings passed intact")
         check(settings.explicitOptions == ["--external", "--voice", "--strength"], "explicit defaults can override saved settings")
+        let looping = try CommandOptions.parse(["--file", "song.mp3", "--loop", "--light"])
+        check(looping.loop && !looping.dark, "loop and theme flags")
+        check(looping.explicitOptions == ["--loop", "--light"], "loop and theme override persisted defaults")
+        let diagnostics = try CommandOptions.parse(["--diagnose", "--external", "--dashboard-child"])
+        check(diagnostics.diagnose && !diagnostics.dashboard && diagnostics.external, "diagnostics need no activity or dashboard recursion")
+        reject(["--diagnose", "--file", "song.mp3"])
+        reject(["--diagnose", "--dashboard"])
+        reject(["--diagnose", "--loop"])
+        reject(["--show", "--loop"])
         reject(["--mode", "unknown"])
         reject(["--mode", "speech"])
         reject(["--text", " "])
@@ -46,6 +56,7 @@ struct OptionsTests {
         reject(["--mode", "melody", "--text", "hello"])
         reject(["--unknown"])
         check(try CommandOptions.parse(["--help"]).help, "help needs no hardware")
+        check(try CommandOptions.parse(["--version"]).version, "version needs no hardware")
         print("Options: \(count) checks passed.")
     }
 }

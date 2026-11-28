@@ -39,21 +39,35 @@ func requestEnd() {
     if activityPlayback || dashboardChild || inCredits || jumpToCredits { stopRequested = true }
     else { jumpToCredits = true }
 }
-func interrupted() -> Bool { stopRequested || skipRequested || jumpToCredits }
+func interrupted() -> Bool {
+    stopRequested || skipRequested || jumpToCredits || motorHealth.failure != nil ||
+        playbackTransportInterrupted()
+}
 
 var timebase = mach_timebase_info_data_t()
 mach_timebase_info(&timebase)
 let ticksPerSecond = 1e9 * Double(timebase.denom) / Double(timebase.numer)
 let t0 = mach_absolute_time()
-func now() -> Double { Double(mach_absolute_time() - t0) / ticksPerSecond }
+func now() -> Double { Double(playbackTimestamp() - t0) / ticksPerSecond }
 /// Waits for a moment on the clock: sleeps, and spins only for the last ~1.5 ms (keeps timing tight
 /// without pinning a CPU core).
 func waitUntil(_ t: UInt64) {
     let margin = UInt64(0.0015 * ticksPerSecond)
-    while !stopRequested {
-        let n = mach_absolute_time()
+    while !interrupted() {
+        if activityPlayback && playbackControls.read().paused { usleep(5000); continue }
+        let n = playbackTimestamp()
         if n >= t { return }
-        if t - n > margin { usleep(useconds_t(Double(t - n - margin) / ticksPerSecond * 1e6)) }
+        if t - n > margin { usleep(useconds_t(min(10_000, Double(t - n - margin) / ticksPerSecond * 1e6))) }
+    }
+}
+/// Preserve the original period timing, but never flood the driver with missed
+/// events after a system stall. Pause is already excluded from this clock.
+func waitForAudio(start: inout UInt64, elapsed: Double) {
+    let target = start + UInt64(max(0, elapsed) * ticksPerSecond)
+    waitUntil(target)
+    let finished = playbackTimestamp()
+    if finished > target, Double(finished - target) / ticksPerSecond > 0.003 {
+        start += finished - target
     }
 }
 func pause(_ seconds: Double) {
@@ -85,7 +99,8 @@ typealias CreateList = @convention(c) () -> Unmanaged<CFArray>?
 typealias GetID = @convention(c) (UnsafeMutableRawPointer, UnsafeMutablePointer<UInt64>) -> Int32
 typealias IsBuiltIn = @convention(c) (UnsafeMutableRawPointer) -> Bool
 typealias ActuatorCreate = @convention(c) (UInt64) -> Unmanaged<CFTypeRef>?
-typealias ActuatorOpen = @convention(c) (CFTypeRef) -> Int32
+// The options argument is required; see upstream discussion os6/nospeaker#5.
+typealias ActuatorOpen = @convention(c) (CFTypeRef, UInt32) -> Int32
 typealias ActuatorClose = @convention(c) (CFTypeRef) -> Int32
 typealias ActuationCreate = @convention(c) (CFDictionary, Int32) -> UnsafeMutableRawPointer?
 typealias ActuationPlay = @convention(c) (UnsafeMutableRawPointer, UnsafeMutableRawPointer, UInt32, Float, Float) -> Int32
@@ -116,12 +131,18 @@ var preferExternal = false
 /// The Mac's model identifier, like "MacBookPro18,3" or "Mac14,3".
 func macModel() -> String {
     var size = 0
-    sysctlbyname("hw.model", nil, &size, nil, 0)
-    var buf = [CChar](repeating: 0, count: max(1, size))
-    sysctlbyname("hw.model", &buf, &size, nil, 0)
+    guard sysctlbyname("hw.model", nil, &size, nil, 0) == 0, size > 0, size < 1024 else { return "Unknown Mac" }
+    var buf = [CChar](repeating: 0, count: size + 1)
+    guard sysctlbyname("hw.model", &buf, &size, nil, 0) == 0 else { return "Unknown Mac" }
     return String(cString: buf)
 }
-let isLaptop = macModel().hasPrefix("MacBook") || IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery")) != 0
+let isLaptop: Bool = {
+    if macModel().hasPrefix("MacBook") { return true }
+    let battery = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
+    guard battery != 0 else { return false }
+    IOObjectRelease(battery)
+    return true
+}()
 
 /// Explains, in plain words, why there's no trackpad to play, and what would fix it.
 func noTrackpad(_ found: Bool) -> Never {
@@ -135,16 +156,21 @@ func noTrackpad(_ found: Bool) -> Never {
         message = "No trackpad was found. Make sure the trackpad is on and connected, then run it again."
     } else {
         message = """
-        Found a trackpad, but it doesn't have a haptic motor (Force Touch), so it can't make sound.
-        It needs a MacBook from 2015 or later, or a Magic Trackpad 2 or newer.
+        A trackpad was found, but its haptic motor could not be opened.
+        This needs a Force Touch trackpad; an older trackpad cannot play sound.
+        If yours supports Force Touch, run ./touchspeaker --diagnose for its driver status.
         """
     }
     fail(message)
 }
 
 func openMotor() -> CFTypeRef {
-    guard let createList, let getID, let actuatorCreate, let actuatorOpen, actuationCreate != nil, actuationPlay != nil else {
-        fail("This version of macOS doesn't have the trackpad functions this needs. It was made for macOS 12 to 27.")
+    guard let createList, let getID, let actuatorCreate, let actuatorOpen, actuatorClose != nil,
+          actuationCreate != nil, actuationPlay != nil else {
+        fail("This version of macOS is missing a required trackpad function.\nRun ./touchspeaker --diagnose to see which functions are available.")
+    }
+    if preferExternal && isBuiltIn == nil {
+        fail("macOS could not identify which trackpad is external.\nRun ./touchspeaker --diagnose, or choose Automatic in Settings.")
     }
     guard let list = createList()?.takeRetainedValue(), CFArrayGetCount(list) > 0 else { noTrackpad(false) }
     deviceList = list
@@ -156,26 +182,30 @@ func openMotor() -> CFTypeRef {
         if getID(dev, &id) == 0 { ids.append((id, isBuiltIn?(dev) ?? false)) }
     }
     deviceCount = ids.count
-    // --external: play only through an external trackpad (a Magic Trackpad), never the built-in one.
-    if preferExternal {
-        for d in ids where !d.builtIn {
-            if let ref = actuatorCreate(d.id)?.takeRetainedValue(), actuatorOpen(ref) == 0 {
-                motorDeviceID = d.id
-                motorBuiltIn = d.builtIn
-                return ref
-            }
-        }
+    // --external tries external trackpads only. A present device whose actuator
+    // refused to open is different from a missing device: retain the driver error.
+    let candidates = preferExternal ? ids.filter { !$0.builtIn } : ids.sorted { $0.builtIn && !$1.builtIn }
+    if candidates.isEmpty && preferExternal {
         fail("""
         --external was given, but no external trackpad was found.
         Turn on your Magic Trackpad (2 or newer, the ones with Force Touch), connect it, and run it again.
         """)
     }
-    for d in ids.sorted(by: { $0.builtIn && !$1.builtIn }) {
-        if let ref = actuatorCreate(d.id)?.takeRetainedValue(), actuatorOpen(ref) == 0 {
+    var errors: [String] = []
+    for d in candidates {
+        guard let ref = actuatorCreate(d.id)?.takeRetainedValue() else { continue }
+        let status = actuatorOpen(ref, 0)
+        if status == 0 {
             motorDeviceID = d.id
             motorBuiltIn = d.builtIn
+            motorHealth.reset()
             return ref
         }
+        errors.append("\(d.builtIn ? "Built-in" : "External") trackpad: \(motorStatusDescription(status))")
+    }
+    if !errors.isEmpty {
+        fail("The trackpad driver refused to open its motor.\n" + errors.joined(separator: "\n") +
+             "\nTry reconnecting an external trackpad, then run ./touchspeaker --diagnose.")
     }
     noTrackpad(true)
 }
@@ -186,7 +216,9 @@ var motorPointer: UnsafeMutableRawPointer?
 /// Plays tones (Hz, relative strength) together for `ms` at overall `level` (0…1). Strengths are scaled to
 /// add up to 1: past that is louder, but the driver starts stalling on long runs.
 func play(_ tones: [(hz: Double, amp: Double)], ms: Double, level: Float) {
-    guard !stopRequested, let motorPointer, !tones.isEmpty, ms.isFinite, ms > 0, level.isFinite else { return }
+    guard playbackCheckpoint() else { return }
+    guard !stopRequested, motorHealth.failure == nil, let motorPointer, !tones.isEmpty,
+          ms.isFinite, ms > 0, level.isFinite else { return }
     let tones = tones.filter { $0.hz.isFinite && $0.hz > 0 && $0.amp.isFinite && $0.amp > 0 }
     guard !tones.isEmpty else { return }
     let effectiveLevel = min(1, max(0, level)) * currentOutputStrength()
@@ -196,9 +228,13 @@ func play(_ tones: [(hz: Double, amp: Double)], ms: Double, level: Float) {
         "BaseWaveform": ["Type": "Gaussian", "Amplitude": 0.0, "DurationMS": ms],
         "Tones": tones.map { ["Type": "Sine", "Amplitude": $0.amp / sum, "DurationMS": ms, "DelayMS": 0.0, "FrequencykHz": $0.hz / 1000] },
     ]
-    guard let act = actuationCreate!(shape as CFDictionary, 0) else { return }
-    _ = actuationPlay!(act, motorPointer, 0, effectiveLevel, 0)
+    guard let act = actuationCreate!(shape as CFDictionary, 0) else {
+        motorHealth.recordCreationFailure()
+        return
+    }
+    let status = actuationPlay!(act, motorPointer, 0, effectiveLevel, 0)
     Unmanaged<AnyObject>.fromOpaque(act).release()
+    guard motorHealth.recordSubmission(status) else { return }
     let first = tones[0].hz
     live {
         $0.actuations += 1; $0.hz = first; $0.level = Double(effectiveLevel); $0.lastPlay = now()
@@ -307,61 +343,155 @@ let hop = 0.010
 let sampleRate = 16000.0
 var voiceName: String?
 
-/// True if `say` has a voice by this name. (`say` quietly falls back to the default voice for unknown names.)
+private enum VoicePreparationError: LocalizedError {
+    case cancelled
+    case message(String)
+    var errorDescription: String? {
+        switch self {
+        case .cancelled: return "Speech preparation was cancelled."
+        case .message(let message): return message
+        }
+    }
+}
+
+private func voiceTemporaryDirectory() throws -> URL {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("nospeaker-voice-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    return directory
+}
+
+private func voiceLog(_ url: URL, limit: Int = 4096) -> String {
+    guard let handle = try? FileHandle(forReadingFrom: url) else { return "" }
+    defer { try? handle.close() }
+    let data = (try? handle.read(upToCount: limit)) ?? Data()
+    let text = String(decoding: data, as: UTF8.self)
+    return String(text.unicodeScalars.filter {
+        ($0.value == 9 || $0.value == 10 || !CharacterSet.controlCharacters.contains($0)) &&
+        !((0x202a...0x202e).contains($0.value) || (0x2066...0x2069).contains($0.value))
+    }).trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+/// File-backed output avoids a full stdout/stderr pipe blocking `say`. Timeouts
+/// use the system clock so pausing playback cannot extend a stuck voice command.
+private func runVoiceProcess(_ arguments: [String], in directory: URL, timeout: TimeInterval,
+                             audioOutput: URL? = nil) throws -> String {
+    if stopRequested { throw VoicePreparationError.cancelled }
+    let stdoutURL = directory.appendingPathComponent("say.stdout")
+    let stderrURL = directory.appendingPathComponent("say.stderr")
+    for url in [stdoutURL, stderrURL] {
+        guard FileManager.default.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+            throw VoicePreparationError.message("Could not create a temporary voice log.")
+        }
+    }
+    let output = try FileHandle(forWritingTo: stdoutURL)
+    defer { try? output.close() }
+    let errors = try FileHandle(forWritingTo: stderrURL)
+    defer { try? errors.close() }
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/say")
+    process.arguments = arguments
+    process.standardInput = FileHandle.nullDevice
+    process.standardOutput = output
+    process.standardError = errors
+    do { try process.run() }
+    catch { throw VoicePreparationError.message("Could not start macOS's voice (/usr/bin/say): \(error.localizedDescription)") }
+    let deadline = ProcessInfo.processInfo.systemUptime + timeout
+    var failure: VoicePreparationError?
+    while process.isRunning {
+        if stopRequested { failure = .cancelled; break }
+        if ProcessInfo.processInfo.systemUptime >= deadline {
+            failure = .message("macOS's voice did not finish within \(Int(timeout)) seconds. Try a shorter line or another installed voice.")
+            break
+        }
+        if [stdoutURL, stderrURL].contains(where: { ((try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) > 1_048_576 }) {
+            failure = .message("macOS's voice returned an unexpectedly large diagnostic log.")
+            break
+        }
+        if let audioOutput, ((try? audioOutput.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) > 19_300_000 {
+            failure = .message("That line produced more than five minutes of speech. Try a shorter line.")
+            break
+        }
+        usleep(20_000)
+    }
+    if failure != nil {
+        process.terminate()
+        let end = ProcessInfo.processInfo.systemUptime + 1
+        while process.isRunning && ProcessInfo.processInfo.systemUptime < end { usleep(10_000) }
+        if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+    }
+    process.waitUntilExit()
+    if let failure { throw failure }
+    if stopRequested { throw VoicePreparationError.cancelled }
+    guard process.terminationStatus == 0 else {
+        let details = voiceLog(stderrURL)
+        throw VoicePreparationError.message("macOS's voice exited with status \(process.terminationStatus)." +
+            (details.isEmpty ? " Try another installed voice." : "\n" + details))
+    }
+    return voiceLog(stdoutURL, limit: 1_048_576)
+}
+
+/// True if `say` has a voice by this name. A failed enumeration is reported as
+/// its own error instead of silently falling back or claiming a voice is missing.
 func voiceExists(_ name: String) -> Bool {
-    let p = Process(), pipe = Pipe()
-    p.executableURL = URL(fileURLWithPath: "/usr/bin/say")
-    p.arguments = ["-v", "?"]
-    p.standardOutput = pipe
-    guard (try? p.run()) != nil else { return true }   // can't check: let `say` decide
-    let list = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-    p.waitUntilExit()
-    let wanted = name.lowercased()
-    return list.split(separator: "\n").contains { line in
-        let l = line.lowercased()
-        return l.hasPrefix(wanted + " ") || l.hasPrefix(wanted + "\t")
+    do {
+        let directory = try voiceTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let list = try runVoiceProcess(["-v", "?"], in: directory, timeout: 15)
+        let wanted = name.lowercased()
+        return list.split(separator: "\n").contains { line in
+            let value = line.lowercased()
+            return value.hasPrefix(wanted + " ") || value.hasPrefix(wanted + "\t")
+        }
+    } catch VoicePreparationError.cancelled {
+        return true // The caller observes stopRequested before starting playback.
+    } catch {
+        fail(error.localizedDescription, headline: "TouchSpeaker could not list the installed voices.")
     }
 }
 
 func render(_ text: String) -> [Frame] {
     if stopRequested { return [] }
-    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("nospeaker-voice-\(UUID().uuidString)", isDirectory: true)
     do {
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-    } catch { fail("Could not prepare a temporary folder for speech: \(error.localizedDescription)") }
-    defer { try? FileManager.default.removeItem(at: directory) }
-    let url = directory.appendingPathComponent("voice.wav")
-    let textURL = directory.appendingPathComponent("text.txt")
-    do { try text.write(to: textURL, atomically: true, encoding: .utf8) }
-    catch { fail("Could not prepare the text for speech: \(error.localizedDescription)") }
-    let p = Process()
-    p.executableURL = URL(fileURLWithPath: "/usr/bin/say")
-    p.arguments = ["-o", url.path, "--file-format=WAVE", "--data-format=LEF32@16000", "-f", textURL.path] + (voiceName.map { ["-v", $0] } ?? [])
-    do { try p.run() } catch { fail("It couldn't run macOS's voice (/usr/bin/say), which it needs to talk.") }
-    while p.isRunning {
-        if stopRequested {
-            p.terminate()
-            let end = now() + 1
-            while p.isRunning && now() < end { usleep(10_000) }
-            if p.isRunning { kill(p.processIdentifier, SIGKILL) }
-            break
+        let directory = try voiceTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("voice.wav")
+        let textURL = directory.appendingPathComponent("text.txt")
+        try text.write(to: textURL, atomically: true, encoding: .utf8)
+        _ = try runVoiceProcess(["-o", url.path, "--file-format=WAVE", "--data-format=LEF32@16000", "-f", textURL.path] +
+            (voiceName.map { ["-v", $0] } ?? []), in: directory, timeout: 120, audioOutput: url)
+        if stopRequested { return [] }
+        let file = try AVAudioFile(forReading: url)
+        guard file.length > 0, file.length <= Int64(sampleRate * 300),
+              abs(file.processingFormat.sampleRate - sampleRate) < 1,
+              let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)) else {
+            throw VoicePreparationError.message("macOS's voice returned empty, overly long, or unsupported audio.")
         }
-        usleep(10_000)
-    }
-    p.waitUntilExit()
-    if stopRequested { return [] }
-    guard p.terminationStatus == 0, let file = try? AVAudioFile(forReading: url),
-          let buf = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)),
-          (try? file.read(into: buf)) != nil, let ch = buf.floatChannelData?[0] else {
-        if let voiceName {
-            fail("There's no voice called \"\(voiceName)\" on this Mac.\nList the voices you have with: say -v '?'", headline: "nospeaker can't use that voice.")
+        try file.read(into: buffer)
+        guard let channel = buffer.floatChannelData?[0], buffer.frameLength > 0 else {
+            throw VoicePreparationError.message("macOS's voice returned no readable audio samples.")
         }
-        fail("macOS's voice (say) couldn't speak that line.", headline: "nospeaker couldn't prepare its voice.")
+        let samples = Array(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
+        guard samples.allSatisfy({ $0.isFinite }) else {
+            throw VoicePreparationError.message("macOS's voice returned invalid audio samples. Try another installed voice.")
+        }
+        let peak = samples.reduce(Float(0)) { max($0, abs($1)) }
+        guard peak >= 0.001 else {
+            throw VoicePreparationError.message("macOS's voice returned silence." +
+                (geteuid() == 0 ? " Run TouchSpeaker without sudo; the root account may not have your voices." :
+                    " Check the voice with: say \"hello there\". Then select another installed voice in Settings."))
+        }
+        let frames = analyse(samples)
+        if stopRequested { return [] }
+        guard let first = frames.firstIndex(where: { $0.level > 0 }),
+              let last = frames.lastIndex(where: { $0.level > 0 }) else {
+            throw VoicePreparationError.message("That line produced no playable speech. Try different words or another installed voice.")
+        }
+        return Array(frames[first...last])
+    } catch VoicePreparationError.cancelled {
+        return []
+    } catch {
+        fail(error.localizedDescription, headline: "TouchSpeaker could not prepare its voice.")
     }
-    var f = analyse(Array(UnsafeBufferPointer(start: ch, count: Int(buf.frameLength))))
-    while let first = f.first, first.level == 0 { f.removeFirst() }
-    while let last = f.last, last.level == 0 { f.removeLast() }
-    return f
 }
 
 func lpc(_ x: [Double], order p: Int) -> ([Double], Double) {
@@ -542,14 +672,14 @@ func hz(_ note: String) -> Double {
 
 /// A felt-and-heard thump: a fast pitch dive.
 func thump(_ amp: Double) {
-    let start = mach_absolute_time()
+    var start = playbackTimestamp()
     var t = 0.0
-    while t < 0.11 && !stopRequested {
+    while t < 0.11 && !interrupted() {
         let f = 120 + 780 * exp(-t / 0.02)
         let seg = 1 / f
         play([(f, 1)], ms: seg * 1000, level: Float(amp * exp(-t / 0.05)))
         t += seg
-        waitUntil(start + UInt64(t * ticksPerSecond))
+        waitForAudio(start: &start, elapsed: t)
     }
 }
 
@@ -560,14 +690,14 @@ func heartbeat() {
 }
 
 func sweep(seconds: Double = 6) {
-    let start = mach_absolute_time()
+    var start = playbackTimestamp()
     var t = 0.0
     while t < seconds && !interrupted() {
         let f = 100 * pow(40, t / seconds)
         let seg = max(1, (0.02 * f).rounded()) / f
         play([(f, 1)], ms: seg * 1000, level: 1)
         t += seg
-        waitUntil(start + UInt64(t * ticksPerSecond))
+        waitForAudio(start: &start, elapsed: t)
     }
 }
 
@@ -575,7 +705,7 @@ func talk(_ frames: [Frame], text: String) {
     guard !frames.isEmpty else { return }
     let total = Double(frames.count) * hop
     caption(text, seconds: total)
-    let start = mach_absolute_time()
+    var start = playbackTimestamp()
     var t = 0.0
     while t < total && !interrupted() {
         let f = frames[min(frames.count - 1, Int(t / hop))]
@@ -591,7 +721,7 @@ func talk(_ frames: [Frame], text: String) {
             }
         }
         t += step
-        waitUntil(start + UInt64(t * ticksPerSecond))
+        waitForAudio(start: &start, elapsed: t)
     }
     live { $0.f0 = 0; $0.f1 = 0; $0.f2 = 0 }
 }
@@ -605,7 +735,7 @@ func sing() {
                                       ("E6", 0.5), ("C6", 0.5), ("A5", 1), ("C6", 0.5), ("E6", 0.5), ("A6", 2.5)]
     let phraseEnds: Set<Int> = [5, 11, 17]
     var previous: Double?
-    let start = mach_absolute_time()
+    var start = playbackTimestamp()
     var t = 0.0, at = 0.0
     for (i, (name, beats)) in melody.enumerated() {
         if interrupted() { break }
@@ -624,12 +754,12 @@ func sing() {
             let seg = max(1, ((age < 0.06 ? 0.02 : 0.045) * f).rounded()) / f
             play([(f, 1)], ms: min(seg, at + sounding - t + 0.004) * 1000, level: Float(level))
             t += seg
-            waitUntil(start + UInt64(t * ticksPerSecond))
+            waitForAudio(start: &start, elapsed: t)
         }
         previous = phraseEnds.contains(i) ? nil : target
         live { $0.noteRow = -1 }
         at += length
-        if t < at { t = at; waitUntil(start + UInt64(t * ticksPerSecond)) }
+        if t < at { t = at; waitForAudio(start: &start, elapsed: t) }
     }
 }
 
@@ -655,8 +785,8 @@ func groove(bars: Int, rapBar: Int, rap: [Frame], rapText: String) {
     let end = Double(bars) * barLen
     var t = 0.0, next = 0, rapping = false
     var ringing: [Hit] = []
-    let start = mach_absolute_time()
-    while t < end && !stopRequested {
+    var start = playbackTimestamp()
+    while t < end && !stopRequested && motorHealth.failure == nil && !(activityPlayback && playbackControls.read().restart) {
         if (skipRequested && !rapping) || jumpToCredits { break }
         while next < hits.count, hits[next].t <= t + 0.0005 {
             let h = hits[next]
@@ -722,7 +852,7 @@ func groove(bars: Int, rapBar: Int, rap: [Frame], rapText: String) {
         let total = use.reduce(0) { $0 + $1.amp }
         if total > 0.01 { play(use, ms: step * 1000, level: Float(min(1, total))) }
         t += step
-        waitUntil(start + UInt64(t * ticksPerSecond))
+        waitForAudio(start: &start, elapsed: t)
     }
     live { $0.step = -1; $0.f0 = 0; $0.f1 = 0; $0.f2 = 0 }
 }
@@ -732,7 +862,7 @@ func groove(bars: Int, rapBar: Int, rap: [Frame], rapText: String) {
 func touchToPlay(unlimited: Bool = false) {
     guard startTouch() else { live { $0.touchMissed = true }; pause(1.5); return }
     defer { stopTouch() }
-    live { $0.touchWaitUntil = now() + 8 }
+    live { $0.touchWaitUntil = unlimited ? 0 : now() + 8 }
     let waitEnd = unlimited ? Double.greatestFiniteMagnitude : now() + 8
     while now() < waitEnd && !interrupted() && !contact.down { usleep(5000) }
     guard contact.down else { live { $0.touchMissed = true }; pause(1.5); return }
@@ -755,7 +885,7 @@ func touchToPlay(unlimited: Bool = false) {
         let f = current * pow(2, depth * sin(2 * .pi * 6 * age) / 12)
         let level = min(1, max(0.5, 0.3 + Double(c.size) * 0.8))
         let seg = max(1, (0.02 * f).rounded()) / f
-        let t0 = mach_absolute_time()
+        let t0 = playbackTimestamp()
         play([(f, 1)], ms: seg * 1000, level: Float(level))
         live { $0.noteName = noteName(f) }
         waitUntil(t0 + UInt64(seg * ticksPerSecond))
@@ -771,20 +901,20 @@ func noteName(_ f: Double) -> String {
 
 /// A sparkle to close: an arpeggio up, then the motor's purest note.
 func sparkle() {
-    for n in ["A5", "C6", "E6", "A6", "C7"] where !stopRequested {
+    for n in ["A5", "C6", "E6", "A6", "C7"] where !interrupted() {
         let f = hz(n)
         let seg = (0.07 * f).rounded() / f
         play([(f, 1)], ms: seg * 1000, level: 0.9)
-        let end = mach_absolute_time() + UInt64(seg * ticksPerSecond)
+        let end = playbackTimestamp() + UInt64(seg * ticksPerSecond)
         waitUntil(end)
     }
-    let start = mach_absolute_time()
+    var start = playbackTimestamp()
     var t = 0.0
-    while t < 0.6 && !stopRequested {
+    while t < 0.6 && !interrupted() {
         let seg = (0.02 * 3951).rounded() / 3951
         play([(3951, 1)], ms: seg * 1000, level: Float(exp(-t / 0.18)))
         t += seg
-        waitUntil(start + UInt64(t * ticksPerSecond))
+        waitForAudio(start: &start, elapsed: t)
     }
 }
 
@@ -796,10 +926,10 @@ func saySuggestion(at t: Double) -> String { saySuggestions[Int(t / 3) % saySugg
 /// Say anything: you type a line and the trackpad says it. Up to five lines; return on an empty line or esc
 /// goes to the credits, and so do 25 seconds without typing.
 func sayAnything() {
-    for _ in 0..<5 where !stopRequested && !jumpToCredits {
+    for _ in 0..<5 where !stopRequested && !jumpToCredits && motorHealth.failure == nil {
         live { $0.inputActive = true; $0.inputText = ""; $0.inputSubmitted = false; $0.sayStatus = "typing"; $0.caption = "" }
         var lastChange = now(), lastText = ""
-        while !stopRequested && !jumpToCredits {
+        while !stopRequested && !jumpToCredits && motorHealth.failure == nil {
             let st = snapshot()
             if st.inputSubmitted || st.inputDone { break }
             if st.inputText != lastText { lastText = st.inputText; lastChange = now() }
@@ -809,7 +939,7 @@ func sayAnything() {
         let st = snapshot()
         live { $0.inputActive = false }
         let text = st.inputText.trimmingCharacters(in: .whitespaces)
-        if st.inputDone || text.isEmpty || stopRequested || jumpToCredits { break }
+        if st.inputDone || text.isEmpty || stopRequested || jumpToCredits || motorHealth.failure != nil { break }
         live { $0.sayStatus = "preparing" }
         let frames = render(text)
         live { $0.sayStatus = "speaking"; $0.sayCount += 1 }
@@ -849,6 +979,7 @@ func out(_ s: String) {
         var off = 0
         while off < count {
             let n = write(outFD, buf.baseAddress! + off, count - off)
+            if n < 0 && errno == EINTR { continue }
             if n <= 0 { break }
             off += n
         }
@@ -888,7 +1019,13 @@ func terminalSize() -> (w: Int, h: Int) {
     return (80, 24)
 }
 
-struct Cell: Equatable { var ch: Character = " "; var fg: UInt8 = 250; var bg: UInt8 = 16; var bold = false }
+struct Cell: Equatable {
+    var ch: Character = " "
+    var fg: UInt8 = 250
+    var bg: UInt8 = 16
+    var bold = false
+    var continuation = false
+}
 
 /// Colours are chosen as xterm 256-colour indexes but sent as exact 24-bit RGB, so a terminal's own theme
 /// (light themes remap the palette) can't change them: black stays black.
@@ -936,9 +1073,20 @@ final class Canvas {
     }
     func text(_ x: Int, _ y: Int, _ s: String, _ fg: UInt8, bg: UInt8 = 16, bold: Bool = false) {
         var i = x
-        for c in s { put(i, y, c, fg, bg: bg, bold: bold); i += 1 }
+        for c in s {
+            let width = playbackColumns(c)
+            if width == 0 { continue }
+            if i + width > w { break }
+            put(i, y, c, fg, bg: bg, bold: bold)
+            if width == 2, i >= 0, y >= 0, y < h {
+                cells[y * w + i + 1] = Cell(ch: " ", fg: fg, bg: bg, bold: bold, continuation: true)
+            }
+            i += width
+        }
     }
-    func centered(_ y: Int, _ s: String, _ fg: UInt8, bold: Bool = false) { text((w - s.count) / 2, y, s, fg, bold: bold) }
+    func centered(_ y: Int, _ s: String, _ fg: UInt8, bold: Bool = false) {
+        text((w - s.reduce(0) { $0 + playbackColumns($1) }) / 2, y, s, fg, bold: bold)
+    }
     /// What the terminal is showing now, to send only the cells that changed.
     var shown: [Cell]?
     func changes(originX: Int, originY: Int) -> String {
@@ -947,6 +1095,7 @@ final class Canvas {
         var writeAt = -1
         for i in 0..<(w * h) {
             let c = cells[i]
+            if c.continuation { continue }
             if let shown, shown[i] == c { continue }
             if writeAt != i { s += "\u{1B}[\(originY + i / w + 1);\(originX + i % w + 1)H" }
             if pen == nil || pen!.bold != c.bold { s += c.bold ? "\u{1B}[1m" : "\u{1B}[22m" }
@@ -954,7 +1103,8 @@ final class Canvas {
             if pen == nil || pen!.bg != c.bg { s += "\u{1B}[48;2;\(rgbTable[Int(c.bg)])m" }
             s.append(c.ch)
             pen = c
-            writeAt = (i % w == w - 1) ? -1 : i + 1
+            let width = max(1, playbackColumns(c.ch))
+            writeAt = (i % w + width >= w) ? -1 : i + width
         }
         shown = cells
         return s.isEmpty ? "" : s + "\u{1B}[0m"
@@ -1280,7 +1430,7 @@ func drawTouch(_ cv: Canvas, _ s: LiveState, _ t: Double) {
         cv.text(rx, 11, "▶ PUT A FINGER ON", blink ? inkC : midC, bold: true)
         cv.text(rx, 12, "  THE TRACKPAD", blink ? inkC : midC, bold: true)
         cv.text(rx, 14, "glide lightly, no need to click", midC)
-        cv.text(rx, 16, String(format: "waiting %.0fs", max(0, s.touchWaitUntil - t)), dimC)
+        cv.text(rx, 16, s.touchWaitUntil == 0 ? "ready whenever you are" : String(format: "waiting %.0fs", max(0, s.touchWaitUntil - t)), dimC)
     } else {
         cv.text(rx, 10, "TOUCH TO PLAY", inkC, bold: true)
         cv.text(rx, 12, "slide left/right   pitch", bodyC)
@@ -1290,9 +1440,13 @@ func drawTouch(_ cv: Canvas, _ s: LiveState, _ t: Double) {
         cv.text(rx, 16, "note", dimC); cv.text(rx + 6, 16, on ? s.noteName : "-", inkC, bold: true)
         cv.text(rx + 12, 16, on ? String(format: "%4.0f hz", s.hz) : "", midC)
         cv.text(rx, 17, asciiBar(on ? s.level : 0, width: 22), bodyC)
-        let left = max(0, s.touchEnds - t)
-        cv.text(rx, 19, asciiBar(left / 12, width: 22), inkC)
-        cv.text(rx + 22, 19, String(format: "%2.0fs", left), dimC)
+        if s.touchEnds > 1_000_000 {
+            cv.text(rx, 19, "no time limit · B to return", dimC)
+        } else {
+            let left = max(0, s.touchEnds - t)
+            cv.text(rx, 19, asciiBar(left / 12, width: 22), inkC)
+            cv.text(rx + 22, 19, String(format: "%2.0fs", left), dimC)
+        }
     }
 }
 
@@ -1507,26 +1661,26 @@ func show(visuals: Bool) {
     }
 
     // 2. It wakes up: a heartbeat, no words yet.
-    if !stopRequested && !jumpToCredits { enter(.heart, 2, "WAKING UP"); pause(0.3); heartbeat() }
+    if motorHealth.failure == nil && !stopRequested && !jumpToCredits { enter(.heart, 2, "WAKING UP"); pause(0.3); heartbeat() }
     // 3. Its first words: hello, who it is, what it knows (the reveal).
-    if !stopRequested && !jumpToCredits { enter(.talk, 3, "FIRST WORDS"); say("“\(greeting)”"); pause(0.4); talk(voices[greeting]!, text: greeting); pause(0.9) }
+    if motorHealth.failure == nil && !stopRequested && !jumpToCredits { enter(.talk, 3, "FIRST WORDS"); say("“\(greeting)”"); pause(0.4); talk(voices[greeting]!, text: greeting); pause(0.9) }
     // 4. How: the sweep.
-    if !stopRequested && !jumpToCredits { enter(.sweep, 4, "SWEEP"); say("sweep 100 Hz → 4 kHz"); pause(0.3); sweep(); pause(0.4) }
+    if motorHealth.failure == nil && !stopRequested && !jumpToCredits { enter(.sweep, 4, "SWEEP"); say("sweep 100 Hz → 4 kHz"); pause(0.3); sweep(); pause(0.4) }
     // 5. Melody.
-    if !stopRequested && !jumpToCredits { enter(.sing, 5, "MELODY"); say("♪ melody"); pause(0.4); sing(); pause(0.5) }
+    if motorHealth.failure == nil && !stopRequested && !jumpToCredits { enter(.sing, 5, "MELODY"); say("♪ melody"); pause(0.4); sing(); pause(0.5) }
     // 6. Beat, then the rap over it.
-    if !stopRequested && !jumpToCredits {
+    if motorHealth.failure == nil && !stopRequested && !jumpToCredits {
         enter(.beat, 6, "BEAT"); say("beat · then rap: “\(rapLine)”")
         groove(bars: 4, rapBar: 2, rap: voices[rapLine]!, rapText: rapLine); pause(0.5)
     }
     // 7. Your turn.
-    if !stopRequested && !jumpToCredits { enter(.yourTurn, 7, "YOUR TURN"); say("“\(turnLine)”"); pause(0.3); talk(voices[turnLine]!, text: turnLine); pause(0.4) }
+    if motorHealth.failure == nil && !stopRequested && !jumpToCredits { enter(.yourTurn, 7, "YOUR TURN"); say("“\(turnLine)”"); pause(0.3); talk(voices[turnLine]!, text: turnLine); pause(0.4) }
     // 8. Touch to play.
-    if !stopRequested && !jumpToCredits { enter(.touch, 8, "TOUCH TO PLAY"); say("touch the trackpad: slide for pitch (12 s)"); touchToPlay() }
+    if motorHealth.failure == nil && !stopRequested && !jumpToCredits { enter(.touch, 8, "TOUCH TO PLAY"); say("touch the trackpad: slide for pitch (12 s)"); touchToPlay() }
     // 9. Say anything (only with the screen: it needs typing).
-    if !stopRequested && !jumpToCredits && visuals { enter(.say, 9, "SAY ANYTHING"); sayAnything() }
+    if motorHealth.failure == nil && !stopRequested && !jumpToCredits && visuals { enter(.say, 9, "SAY ANYTHING"); sayAnything() }
     // 10. Outro.
-    if !stopRequested {
+    if motorHealth.failure == nil && !stopRequested {
         jumpToCredits = false
         inCredits = true
         enter(.outro, 10, "OUTRO")
@@ -1536,7 +1690,7 @@ func show(visuals: Bool) {
         if visuals && !dashboardChild {
             keyPressed = false
             live { $0.waitingForKey = true }
-            while !keyPressed && !stopRequested { usleep(20_000) }
+            while !keyPressed && !stopRequested && motorHealth.failure == nil { usleep(20_000) }
         } else {
             pause(1.0)
         }
@@ -1545,7 +1699,7 @@ func show(visuals: Bool) {
     let s = snapshot()
     if visuals { stopRenderer() }
     if interactive { restoreTerminal() }
-    if !dashboardChild { signOff(seconds: Int(now() - s.started), actuations: s.actuations) }
+    if !dashboardChild && motorHealth.failure == nil { signOff(seconds: Int(now() - s.started), actuations: s.actuations) }
 }
 
 func signOff(seconds: Int, actuations: Int) {
@@ -1576,12 +1730,14 @@ do {
     fail(error.localizedDescription + "\nRun ./nospeaker --help for usage.", headline: "nospeaker could not use those options.", code: 64)
 }
 if options.help { print(dashboardHelp); exit(0) }
+if options.version { print("TouchSpeaker \(CommandOptions.appVersion)"); exit(0) }
 
 // Opening the menu does not acquire or require a trackpad. Every selected activity
 // gets a separate process, so a hardware/voice error returns to a usable dashboard.
 if options.dashboard {
     exit(runDashboard(plain: options.plain, initialVoice: options.voice,
                       initialExternal: options.external, initialStrength: options.strength,
+                      initialLoop: options.loop, initialDark: options.dark,
                       explicitOptions: options.explicitOptions))
 }
 
@@ -1597,9 +1753,12 @@ signal(SIGTERM) { _ in stopRequested = true }
 signal(SIGHUP) { _ in stopRequested = true }
 atexit { restoreTerminal() }
 
+if options.diagnose { exit(runDiagnostics()) }
+
 if ["speech", "rap", "show"].contains(options.mode ?? ""), let voiceName, !voiceExists(voiceName) {
     fail("There's no voice called \"\(voiceName)\" on this Mac.\nChoose another voice in Settings, or list voices with: say -v '?'", headline: "nospeaker can't use that voice.", code: 64)
 }
+if stopRequested { exit(0) }
 motor = openMotor()
 motorPointer = Unmanaged.passUnretained(motor! as AnyObject).toOpaque()
 
@@ -1610,6 +1769,11 @@ if options.mode == "show" {
     let interactive = isatty(STDOUT_FILENO) == 1 && isatty(STDIN_FILENO) == 1
     let visuals = !options.plain && interactive && size.w >= 80 && size.h >= 24
     show(visuals: visuals)
+    if let failure = motorHealth.failure {
+        restoreTerminal()
+        FileHandle.standardError.write(Data(("\n" + failure + "\n").utf8))
+        exitStatus = 1
+    }
 } else {
     exitStatus = runActivity(options)
 }
