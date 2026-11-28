@@ -364,6 +364,14 @@ func runActivity(_ options: CommandOptions) -> Int32 {
         playbackControls.update { $0.detail = playbackClean(speech) }
     }
     playbackControls.update { $0.loading = false; $0.canPause = true }
+    let activityDuration: Double
+    if options.file != nil { activityDuration = Double(music.count) * musicHop }
+    else if options.mode == "speech" { activityDuration = Double(voice.count) * hop }
+    else {
+        let durations: [String: Double] = ["heartbeat": 2.28, "sweep": 6, "melody": 7.232142857,
+                                           "beat": 32.0 * 60.0 / 92.0, "rap": 16.0 * 60.0 / 92.0, "test": 0.4]
+        activityDuration = durations[options.mode ?? ""] ?? 0
+    }
     while failure == nil && !stopRequested {
         _ = playbackControls.takeRestart()
         live { value in let submitted = value.actuations; value = LiveState(); value.actuations = submitted }
@@ -371,10 +379,7 @@ func runActivity(_ options: CommandOptions) -> Int32 {
         playbackControls.update {
             $0.completed = false; $0.startedAt = begun; $0.elapsed = 0; $0.seekSeconds = 0
             $0.canSeek = options.file != nil
-            $0.duration = options.file != nil ? Double(music.count) * musicHop :
-                options.mode == "speech" ? Double(voice.count) * hop :
-                ["heartbeat": 2.28, "sweep": 6, "melody": 7.232142857, "beat": 32 * 60.0 / 92,
-                 "rap": 16 * 60.0 / 92, "test": 0.4][options.mode ?? ""] ?? 0
+            $0.duration = activityDuration
         }
         if options.file != nil { playMusicFrames(music) }
         else {
