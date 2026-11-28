@@ -284,8 +284,11 @@ struct MusicAnalysisCache {
 
     static func fingerprint(_ source: URL, cancelled: () -> Bool = { false }) throws -> MusicSourceFingerprint {
         if cancelled() { throw SongError.cancelled }
-        let before = try source.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-        guard let size = before.fileSize, size > 0, Int64(size) <= maximumSongBytes else {
+        // NSURL caches resource values on macOS. Both snapshots must query the
+        // filesystem directly, including when the caller reuses an edited URL.
+        let before = try FileManager.default.attributesOfItem(atPath: source.path)
+        guard let size = (before[.size] as? NSNumber)?.int64Value,
+              size > 0, size <= maximumSongBytes else {
             throw SongError.message("Choose a nonempty audio file smaller than 200 MB.")
         }
         let file = try FileHandle(forReadingFrom: source)
@@ -298,10 +301,11 @@ struct MusicAnalysisCache {
             guard byteCount <= maximumSongBytes else { throw SongError.message("Choose a file smaller than 200 MB.") }
             checksum.update(bytes)
         }
-        // A fresh URL avoids reusing cached URL resource values after the read.
-        let after = try URL(fileURLWithPath: source.path).resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-        guard byteCount == Int64(size), after.fileSize == before.fileSize,
-              after.contentModificationDate == before.contentModificationDate else {
+        let after = try FileManager.default.attributesOfItem(atPath: source.path)
+        guard byteCount == size, (after[.size] as? NSNumber)?.int64Value == size,
+              after[.modificationDate] as? Date == before[.modificationDate] as? Date,
+              after[.systemNumber] as? NSNumber == before[.systemNumber] as? NSNumber,
+              after[.systemFileNumber] as? NSNumber == before[.systemFileNumber] as? NSNumber else {
             throw SongError.message("The audio file changed while it was being read. Try again.")
         }
         if cancelled() { throw SongError.cancelled }

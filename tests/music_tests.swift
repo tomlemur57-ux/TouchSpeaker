@@ -76,6 +76,7 @@ struct MusicTests {
         check(lastProgress == 1, "analysis progress completes")
 
         try dynamicsAndTrackingTests()
+        try fingerprintTests()
         try cacheTests()
         try pathAndLibraryTests()
         #if os(macOS)
@@ -119,6 +120,54 @@ struct MusicTests {
         let secondNotes = stable[5..<45].map { frame in frame.tones.first { $0.hz > 600 }!.hz }
         let switches = zip(secondNotes, secondNotes.dropFirst()).filter { abs($0 - $1) > 100 }.count
         check(switches == 0, "small competing-peak changes do not flicker between notes")
+    }
+
+    static func fingerprintTests() throws {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appendingPathComponent("nospeaker-fingerprint-tests-" + UUID().uuidString)
+        try manager.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: root) }
+        let source = root.appendingPathComponent("reused-url.mp3")
+        try Data("old".utf8).write(to: source)
+        let oldValues = try source.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+        check(oldValues.fileSize == 3, "test warms the original URL's file metadata")
+        let replacement = Data("a different size after editing".utf8)
+        try replacement.write(to: source)
+        let updated = try MusicAnalysisCache.fingerprint(source)
+        check(updated.byteCount == replacement.count, "fingerprinting ignores stale metadata on a reused URL")
+        check(try MusicAnalysisCache.fingerprint(URL(fileURLWithPath: source.path)) == updated, "fresh and prewarmed URLs fingerprint the same file")
+
+        let fixedDate = Date(timeIntervalSince1970: 1_700_000_000)
+        for replaceFile in [false, true] {
+            let target = root.appendingPathComponent(replaceFile ? "replaced.mp3" : "modified.mp3")
+            try Data(repeating: 1, count: 1_048_576).write(to: target)
+            try manager.setAttributes([.modificationDate: fixedDate], ofItemAtPath: target.path)
+            var calls = 0, mutationError: Error?, rejectedChange = false
+            do {
+                _ = try MusicAnalysisCache.fingerprint(target, cancelled: {
+                    calls += 1
+                    if calls == 3 {
+                        do {
+                            if replaceFile {
+                                try Data(repeating: 2, count: 1_048_576).write(to: target, options: .atomic)
+                                // Size and mtime match; file identity must catch
+                                // a pathname replaced while the old fd is open.
+                                try manager.setAttributes([.modificationDate: fixedDate], ofItemAtPath: target.path)
+                            } else {
+                                let output = try FileHandle(forWritingTo: target)
+                                defer { try? output.close() }
+                                try output.write(contentsOf: Data(repeating: 2, count: 262_144))
+                                try output.synchronize()
+                                try manager.setAttributes([.modificationDate: fixedDate.addingTimeInterval(1)], ofItemAtPath: target.path)
+                            }
+                        } catch { mutationError = error }
+                    }
+                    return false
+                })
+            } catch SongError.message(let message) { rejectedChange = message.contains("changed while") }
+            if let mutationError { throw mutationError }
+            check(rejectedChange, replaceFile ? "same-size pathname replacement during hashing is rejected" : "in-place modification during hashing is rejected")
+        }
     }
 
     static func cacheTests() throws {
