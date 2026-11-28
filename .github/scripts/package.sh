@@ -4,7 +4,7 @@ set -eu
 touchspeaker_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 cd "$touchspeaker_root"
 [ -x .build/nospeaker ] || { printf 'Build the universal executable first.\n' >&2; exit 1; }
-xcrun lipo -verify_arch arm64 x86_64 .build/nospeaker
+xcrun lipo .build/nospeaker -verify_arch arm64 x86_64
 
 mkdir -p dist
 touchspeaker_stage=$(mktemp -d "$touchspeaker_root/dist/package.XXXXXX")

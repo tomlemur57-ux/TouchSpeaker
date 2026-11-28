@@ -41,7 +41,7 @@ jobs:
         if: matrix.runner == 'macos-15'
         run: |
           ./build.sh --universal
-          xcrun lipo -verify_arch arm64 x86_64 .build/nospeaker
+          xcrun lipo .build/nospeaker -verify_arch arm64 x86_64
           /usr/bin/codesign --verify --strict .build/nospeaker
 
       - name: Package universal executable
