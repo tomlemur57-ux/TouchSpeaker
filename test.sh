@@ -5,6 +5,11 @@ nospeaker_root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 cd "$nospeaker_root"
 nospeaker_test_compiler=${NOSPEAKER_TEST_SWIFTC:-swiftc}
 mkdir -p .build/tests
+if [ "$(uname -s)" = Darwin ]; then
+    /bin/sh ./build.sh --native
+    ./.build/nospeaker --help >/dev/null
+    printf 'Native macOS build and help startup passed.\n'
+fi
 "$nospeaker_test_compiler" -swift-version 5 -O Sources/Options.swift tests/options_tests.swift -o .build/tests/options-tests
 .build/tests/options-tests
 "$nospeaker_test_compiler" -swift-version 5 -O Sources/MusicAnalysis.swift Sources/AudioLibrary.swift tests/music_tests.swift -o .build/tests/music-tests
@@ -22,10 +27,6 @@ else
 fi
 "$nospeaker_test_compiler" -frontend -parse Sources/*.swift
 printf 'Swift syntax parsing passed.\n'
-if [ "$(uname -s)" = Darwin ]; then
-    /bin/sh ./build.sh --native
-    ./.build/nospeaker --help >/dev/null
-    printf 'Native macOS build and help startup passed.\n'
-else
+if [ "$(uname -s)" != Darwin ]; then
     printf 'macOS decoding, framework type checking and trackpad playback need a Mac.\n'
 fi
