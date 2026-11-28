@@ -13,6 +13,7 @@ import sys
 import tempfile
 import termios
 import time
+import unicodedata
 
 import pexpect
 
@@ -57,7 +58,11 @@ with tempfile.TemporaryDirectory(prefix="nospeaker-dashboard-tests-") as directo
     child.expect(r"CHILD-ARGUMENTS (.*?)\r\n")
     args = json.loads(child.match.group(1))
     expected_speech = ["--mode", "speech", "--text", text]
-    check(args[:4] == expected_speech,
+    # Darwin's Process argument conversion uses decomposed Unicode. Compare
+    # equivalent text while keeping the command and argument boundaries exact.
+    speech_matches = (len(args) >= 4 and args[:3] == expected_speech[:3] and
+                      unicodedata.normalize("NFC", args[3]) == unicodedata.normalize("NFC", text))
+    check(speech_matches,
           f"UTF-8, Ctrl-U and literal shell syntax: received={args[:4]!r}, expected={expected_speech!r}")
     check("--dashboard-child" in args and args[-2:] == ["--strength", "0.7"], "playback settings passed")
     child.expect("What should your trackpad say")
